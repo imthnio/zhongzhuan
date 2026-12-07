@@ -74,7 +74,8 @@ SHORTCUT="/usr/local/bin/zhuanfa"       # 快捷命令：装好后终端输入 z
 SYSTEMD_UNIT="/etc/systemd/system/realm.service"
 OPENRC_INIT="/etc/init.d/realm"
 STANDALONE_CTL=""                       # 运行时按 CONF_DIR 解析，见 service_file_path()
-_GH_LATEST_JSON=""                      # 缓存当次 GitHub latest release API 响应，避免重复请求触发限流
+_GH_LATEST_JSON=""                      # 缓存当次 GitHub latest release API 响应（同进程变量兜底）
+GH_LATEST_CACHE=""                      # 跨子 shell 缓存文件，避免 $(get_realm_version) 丢缓存重复打 API
 
 # 安全创建临时文件/目录：始终带 XXXXXX 模板（兼容 GNU/BusyBox/BSD mktemp），
 # 并支持指定落盘目录（防止 64MB 小鸡 /tmp tmpfs 空间耗尽或 /tmp noexec 无法执行）。
@@ -109,6 +110,7 @@ make_temp_dir() {
 }
 
 CURL_LOG="$(make_temp_file "" "zhuanfa-curl")" || { echo "无法创建临时日志文件，请检查 /tmp 空间或权限" >&2; exit 1; }
+GH_LATEST_CACHE="$(make_temp_file "" "zhuanfa-gh")" || GH_LATEST_CACHE=""
 # F36：下载/安装中途被 Ctrl-C 打断时，临时目录、staged 二进制、old_bin 备份统一清理：
 # EXIT 时清掉所有已登记项，INT/TERM 时先退出（触发 EXIT 清理），不留垃圾。
 CLEANUP_PATHS=()
@@ -129,7 +131,7 @@ cleanup_temp_files() {
         rm -rf "$LOCK_DIR" 2>/dev/null || true
         LOCK_DIR=""
     fi
-    rm -f "$CURL_LOG"
+    rm -f "$CURL_LOG" "${GH_LATEST_CACHE:-}"
 }
 trap 'cleanup_temp_files' EXIT
 trap 'exit 130' INT
@@ -171,12 +173,24 @@ acquire_lock() {
     fi
     if [ -f "$ldir/pid" ]; then
         holder="$(cat "$ldir/pid" 2>/dev/null || true)"
-        if [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; then
-            rm -rf "$ldir" 2>/dev/null || true
-            if mkdir "$ldir" 2>/dev/null; then
-                printf '%s\n' "$$" > "$ldir/pid" 2>/dev/null || true
-                LOCK_DIR="$ldir"
-                return 0
+        if [[ "$holder" =~ ^[0-9]+$ ]]; then
+            local _kerr="" _alive=0
+            if [ -d "/proc/$holder" ]; then
+                _alive=1
+            elif _kerr="$(kill -0 "$holder" 2>&1)"; then
+                _alive=1
+            else
+                case "$_kerr" in
+                    *"not permitted"*|*"Not permitted"*|*"EPERM"*) _alive=1 ;;
+                esac
+            fi
+            if [ "$_alive" -eq 0 ]; then
+                rm -rf "$ldir" 2>/dev/null || true
+                if mkdir "$ldir" 2>/dev/null; then
+                    printf '%s\n' "$$" > "$ldir/pid" 2>/dev/null || true
+                    LOCK_DIR="$ldir"
+                    return 0
+                fi
             fi
         fi
     fi
@@ -545,7 +559,7 @@ detect_tokio_threads() {
 
 # 判断内核是否启用了 IPv6（用于自动决定 realm 监听 [::] 双栈还是 0.0.0.0 纯 IPv4）
 detect_ipv6_support() {
-    [ -f /proc/net/if_inet6 ] || return 1
+    [ -r /proc/net/if_inet6 ] && grep -q '[0-9a-fA-F]' /proc/net/if_inet6 2>/dev/null || return 1
     if [ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then
         local dis=""
         dis="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true)"
@@ -780,13 +794,14 @@ pkg_install_retry() {
     esac
 }
 
-# 按发行版映射逻辑包名（如 RHEL 系叫 iproute 而非 iproute2，OpenWrt 叫 ca-bundle）
+# 按发行版映射逻辑包名（如 RHEL 系叫 iproute 而非 iproute2，OpenWrt 叫 ca-bundle / coreutils-timeout）
 map_pkg_name() {
     local logical="$1"
     case "$PKG_MGR:$logical" in
         dnf:iproute2|yum:iproute2) echo "iproute" ;;
         opkg:iproute2)             echo "iproute2" ;;
         opkg:ca-certificates)      echo "ca-bundle" ;;
+        opkg:coreutils)            echo "coreutils-timeout" ;;
         *)                         echo "$logical" ;;
     esac
 }
@@ -907,18 +922,23 @@ detect_arch() {
 }
 
 get_realm_version() {
-    # 先问 GitHub API 拿最新版本号并缓存 JSON（避免后续 fetch_realm_digest 再发一次 API 触发 NAT 共享 IP 限流）；
+    # 先问 GitHub API 拿最新版本号并缓存 JSON（写入临时缓存文件，跨 $(...) 子 shell 生效，
+    # 避免后续 fetch_realm_digest 再发一次 API 触发 NAT 共享 IP 限流）；
     # 问不到（如连不上 GitHub 或被 403 限流）就用内置保底版本继续。
     # 注意：提示必须走 stderr（>&2），stdout 只输出版本号。
     say_info "正在查询 realm 最新版本…" >&2
     local json="" ver=""
     _GH_LATEST_JSON=""
+    [ -n "${GH_LATEST_CACHE:-}" ] && : > "$GH_LATEST_CACHE" 2>/dev/null || true
     json="$(http_get_text "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest" 8 15 || true)"
     if [ -n "$json" ]; then
         ver="$(printf '%s\n' "$json" | grep -o '"tag_name": *"[^" ]*"' | head -1 | cut -d'"' -f4)"
     fi
     if [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][a-zA-Z0-9.]+)?$ ]]; then
         _GH_LATEST_JSON="$json"
+        if [ -n "${GH_LATEST_CACHE:-}" ]; then
+            printf '%s\n' "$json" > "$GH_LATEST_CACHE" 2>/dev/null || true
+        fi
         say_ok "官方最新版本：$ver" >&2
     else
         ver="$REALM_PIN_VERSION"
@@ -931,10 +951,15 @@ get_realm_version() {
 # $1=版本号  $2=架构  $3=包前缀（默认 realm，可选 realm-slim）
 # 输出 64 位十六进制（不含 sha256: 前缀）；查不到返回 1。
 fetch_realm_digest() {
-    local ver="$1" asset="$2" pkg_prefix="${3:-realm}" api_json="" digest=""
-    # 优先复用 get_realm_version 缓存的同版本 JSON，少打一次 GitHub API
-    if [ -n "${_GH_LATEST_JSON:-}" ] && printf '%s\n' "$_GH_LATEST_JSON" | grep -q "\"tag_name\": *\"$ver\""; then
-        api_json="$_GH_LATEST_JSON"
+    local ver="$1" asset="$2" pkg_prefix="${3:-realm}" api_json="" digest="" cached=""
+    # 优先复用 get_realm_version 缓存的同版本 JSON（先看变量，再看跨子 shell 缓存文件），少打一次 GitHub API
+    if [ -n "${_GH_LATEST_JSON:-}" ]; then
+        cached="$_GH_LATEST_JSON"
+    elif [ -n "${GH_LATEST_CACHE:-}" ] && [ -s "$GH_LATEST_CACHE" ]; then
+        cached="$(cat "$GH_LATEST_CACHE" 2>/dev/null || true)"
+    fi
+    if [ -n "$cached" ] && printf '%s\n' "$cached" | grep -q "\"tag_name\": *\"$ver\""; then
+        api_json="$cached"
     else
         api_json="$(http_get_text "https://api.github.com/repos/$UPSTREAM_REPO/releases/tags/$ver" 8 15)" || return 1
     fi
@@ -1215,10 +1240,15 @@ standalone_disable_boot() {
         fi
     done
     if command -v crontab >/dev/null 2>&1; then
-        local cur_cron=""
+        local cur_cron="" new_cron=""
         cur_cron="$(crontab -l 2>/dev/null || true)"
         if printf '%s\n' "$cur_cron" | grep -q 'zhuanfa-realm'; then
-            printf '%s\n' "$cur_cron" | grep -v 'zhuanfa-realm' | crontab - >/dev/null 2>&1 || true
+            new_cron="$(printf '%s\n' "$cur_cron" | grep -v 'zhuanfa-realm' || true)"
+            if [ -n "$new_cron" ]; then
+                printf '%s\n' "$new_cron" | crontab - >/dev/null 2>&1 || true
+            else
+                crontab -r >/dev/null 2>&1 || : | crontab - >/dev/null 2>&1 || true
+            fi
         fi
     fi
 }
@@ -1620,7 +1650,7 @@ record_firewall_rule() {
     printf '%s\n' "$entry" >> "$FIREWALL_FILE"
 }
 
-# 兼容不同版本的 iptables（老版 OpenVZ/CentOS 6 可能不支持 -w 5）
+# 兼容不同版本的 iptables / ip6tables（老版 OpenVZ/CentOS 6 可能不支持 -w 5）
 ipt_run() {
     if iptables -w 5 "$@" >/dev/null 2>&1; then
         return 0
@@ -1631,6 +1661,21 @@ ipt_run() {
     case "$err" in
         *"unknown option"*|*"unrecognized option"*|*"invalid option"*|*"Invalid argument"*)
             iptables "$@" >/dev/null 2>&1
+            return $?
+            ;;
+    esac
+    return 1
+}
+
+ip6t_run() {
+    if ip6tables -w 5 "$@" >/dev/null 2>&1; then
+        return 0
+    fi
+    local err=""
+    err="$(ip6tables -w 5 -L -n 2>&1 >/dev/null || true)"
+    case "$err" in
+        *"unknown option"*|*"unrecognized option"*|*"invalid option"*|*"Invalid argument"*)
+            ip6tables "$@" >/dev/null 2>&1
             return $?
             ;;
     esac
@@ -1755,24 +1800,28 @@ open_firewall() {
             fi
             # 双栈/纯 IPv6 机顺手同步 ip6tables（仅当 ip6tables 可用时尝试，失败不影响 IPv4 主流程）
             if detect_ipv6_support && command -v ip6tables >/dev/null 2>&1; then
-                if ! ip6tables -w 5 -C INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT >/dev/null 2>&1; then
-                    if ip6tables -w 5 -I INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT >/dev/null 2>&1; then
+                if ! ip6t_run -C INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT; then
+                    if ip6t_run -I INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT; then
+                        ipt_changed=1
                         record_firewall_rule "$port" ip6tables "$proto" || true
-                    elif ! ip6tables -w 5 -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
-                        if ip6tables -w 5 -I INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+                    elif ! ip6t_run -C INPUT -p "$proto" --dport "$port" -j ACCEPT; then
+                        if ip6t_run -I INPUT -p "$proto" --dport "$port" -j ACCEPT; then
+                            ipt_changed=1
                             record_firewall_rule "$port" ip6tables "$proto" || true
                         fi
                     fi
                 fi
             fi
         done
-        # F15：存盘失败要警告（重启后放行可能失效），并算本次放行未完成
+        # F15：存盘失败（返回 1）要警告并算本次放行未完成；无持久化服务（返回 2）仅提醒重启后可能失效，不误报失败
         if [ "$ipt_changed" -eq 1 ]; then
             local _svrc=0
             save_firewall 1 || _svrc=$?
-            if [ "$_svrc" -ne 0 ]; then
+            if [ "$_svrc" -eq 1 ]; then
                 say_warn "iptables 规则已放行但存盘失败（save_firewall 返回 ${_svrc}），重启后 $port 的放行可能失效"
                 failed=1
+            elif [ "$_svrc" -eq 2 ]; then
+                say_warn "未检测到 iptables 持久化服务，端口 $port 本次已放行，但重启机器后可能失效"
             fi
         fi
         if [ "$failed" -eq 0 ]; then say_ok "系统防火墙已放行 ${port}（iptables，TCP+UDP）"; fi
@@ -1895,11 +1944,23 @@ close_firewall() {
                 ;;
             ip6tables)
                 if command -v ip6tables >/dev/null 2>&1; then
-                    if ip6tables -w 5 -C INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT >/dev/null 2>&1; then
-                        ip6tables -w 5 -D INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT >/dev/null 2>&1 || rc=1
-                    elif ip6tables -w 5 -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
-                        ip6tables -w 5 -D INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1 || rc=1
+                    if ip6t_run -C INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT; then
+                        if ip6t_run -D INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT; then
+                            save_ipt=1
+                            removed_ipt="$removed_ipt $port|ip6tables|$proto"
+                        else
+                            rc=1
+                        fi
+                    elif ip6t_run -C INPUT -p "$proto" --dport "$port" -j ACCEPT; then
+                        if ip6t_run -D INPUT -p "$proto" --dport "$port" -j ACCEPT; then
+                            save_ipt=1
+                            removed_ipt="$removed_ipt $port|ip6tables|$proto"
+                        else
+                            rc=1
+                        fi
                     fi
+                else
+                    rc=1
                 fi
                 ;;
             nft)
@@ -1966,6 +2027,9 @@ save_firewall() {
     # CentOS / RHEL / Rocky / Alma 若启用了 iptables-services
     if [ -f /etc/sysconfig/iptables ] && command -v iptables-save >/dev/null 2>&1; then
         iptables-save > /etc/sysconfig/iptables 2>/dev/null || return 1
+        if [ -f /etc/sysconfig/ip6tables ] && command -v ip6tables-save >/dev/null 2>&1; then
+            ip6tables-save > /etc/sysconfig/ip6tables 2>/dev/null || true
+        fi
         return 0
     fi
     if [ "$allow_install" -eq 1 ] && [ "$PKG_MGR" = "apt-get" ] && command -v iptables-save >/dev/null 2>&1; then
@@ -2446,10 +2510,11 @@ set_hop() {
         fi
     fi
     if [ -n "$_hop_spec" ]; then
-        local s e
+        local s e _hop_items
+        _hop_items="$(hop_spec_items "$_hop_spec")" || { rm -f "$tmp" "$backup"; say_err "跳跃端口不合法：$_hop_spec"; return 1; }
         while read -r s e; do
             printf '%s|%s|%s\n' "$port" "$s" "$e" >> "$tmp" || { rm -f "$tmp" "$backup"; say_err "写入跳跃配置失败"; return 1; }
-        done < <(hop_spec_items "$_hop_spec")
+        done <<< "$_hop_items"
         # 非空 spec 必须产出至少一行，否则不要静默生成空 hop.sh
         local _hop_lines
         _hop_lines="$(awk -F'|' -v p="$port" '$1 == p { c++ } END { print c+0 }' "$tmp")"
@@ -3506,10 +3571,11 @@ main() {
             detect_os; do_uninstall
             ;;
         add)
-            detect_os; install_deps || exit 1
             if [ ! -x "$BIN_PATH" ]; then
                 say_info "检测到尚未安装 realm，自动先安装…"
                 do_install || exit 1
+            else
+                detect_os; install_deps || exit 1
             fi
             add_rule
             ;;

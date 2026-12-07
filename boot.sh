@@ -27,8 +27,8 @@ if ! command -v bash >/dev/null 2>&1 || ! has_dl || ! has_ca; then
     if command -v apk >/dev/null 2>&1; then
         $run apk add --no-cache bash curl ca-certificates
     elif command -v apt-get >/dev/null 2>&1; then
-        $run env DEBIAN_FRONTEND=noninteractive apt-get update -qq -o Acquire::Languages=none || true
-        $run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bash curl ca-certificates
+        $run env DEBIAN_FRONTEND=noninteractive apt-get update -qq -o DPkg::Lock::Timeout=120 -o Acquire::Languages=none || true
+        $run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=120 bash curl ca-certificates
     elif command -v dnf >/dev/null 2>&1; then
         $run dnf install -y --setopt=install_weak_deps=False bash ca-certificates
         has_dl || $run dnf install -y --setopt=install_weak_deps=False curl
@@ -58,6 +58,8 @@ for d in "${TMPDIR:-/tmp}" /var/tmp; do
 done
 [ -n "$f" ] || f="$(mktemp 2>/dev/null)" || { echo "无法创建临时文件" >&2; exit 1; }
 trap 'rm -f "$f"' EXIT
+trap 'rm -f "$f"; exit 130' INT
+trap 'rm -f "$f"; exit 143' TERM
 
 ok=0
 for u in \
@@ -66,11 +68,14 @@ for u in \
     https://v6.gh-proxy.com/https://raw.githubusercontent.com/imthnio/vps-zhongzhuan/main/install.sh \
     https://fastly.jsdelivr.net/gh/imthnio/vps-zhongzhuan@main/install.sh
 do
+    dl_ok=0
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 --max-time 60 "$u" -o "$f" 2>/dev/null || continue
-    else
-        wget -qO "$f" -T 20 "$u" 2>/dev/null || continue
+        curl -fsSL --connect-timeout 10 --max-time 60 "$u" -o "$f" 2>/dev/null && dl_ok=1
     fi
+    if [ "$dl_ok" -ne 1 ] && command -v wget >/dev/null 2>&1; then
+        wget -qO "$f" -T 20 "$u" 2>/dev/null && dl_ok=1
+    fi
+    [ "$dl_ok" -eq 1 ] || continue
     if [ -s "$f" ] && head -n 1 "$f" | grep -q "^#!/bin/bash" && bash -n "$f" 2>/dev/null; then
         ok=1
         break

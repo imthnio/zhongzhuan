@@ -4,7 +4,7 @@ set -u
 cd "$(dirname "$0")" || exit 1
 tmp="$(mktemp -d)" || exit 1
 source ./install.sh
-trap 'rm -rf "$tmp"; rm -f "$CURL_LOG"' EXIT
+trap 'rm -rf "$tmp"; rm -f "$CURL_LOG" "${GH_LATEST_CACHE:-}"' EXIT
 
 CONF_DIR="$tmp/realm"
 CONF_FILE="$CONF_DIR/config.json"
@@ -1507,6 +1507,12 @@ chmod +x "$u10_bin/curl"
 u10_out="$(PATH="$u10_bin:$PATH" sh -c "$u10_cmd" 2>&1)" || fail "U10 one-liner execution failed: $u10_out"
 [ "$u10_out" = "U10_BOOT_OK" ] || fail "U10 unexpected one-liner output: $u10_out"
 # 验证 boot.sh 自身也能正确拉取并校验 install.sh（跳过 HTML 误报页，成功切镜像）
+# mock sudo 透传，避免非 root 跑测试时弹出系统密码框
+cat > "$u10_bin/sudo" <<'EOF'
+#!/bin/sh
+exec "$@"
+EOF
+chmod +x "$u10_bin/sudo"
 cat > "$u10_bin/curl" <<EOF
 #!/bin/sh
 out=""
@@ -1588,7 +1594,82 @@ chmod +x "$u10_alp/apk"
 u10_apk_out="$(PATH="$u10_alp" sh -c "$u10_cmd" 2>&1)" || fail "U10 apk fallback one-liner failed: $u10_apk_out"
 [ "$u10_apk_out" = "U10_APK_RECOVERY_OK" ] || fail "U10 unexpected apk fallback output: $u10_apk_out"
 
+# U11: 审计新增回归（跨子 shell GitHub API 缓存、无持久化服务不误报失败、ip6t_run 降级、锁 EPERM 防误删、boot.sh 信号清理）
+# 1) get_realm_version 跨 $(...) 子 shell 缓存，fetch_realm_digest 不应重复请求 API
+u11_api_calls="$tmp/u11_api_calls"
+: > "$u11_api_calls"
+_GH_LATEST_JSON=""
+curl() {
+    local _url="" _a
+    for _a in "$@"; do
+        case "$_a" in http*) _url="$_a" ;; esac
+    done
+    printf '%s\n' "$_url" >> "$u11_api_calls"
+    printf '{\n  "tag_name": "v2.9.9",\n  "assets": [\n    {\n      "name": "realm-x86_64-unknown-linux-musl.tar.gz",\n      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n    }\n  ]\n}\n'
+    return 0
+}
+u11_ver="$(get_realm_version 2>/dev/null)"
+[ "$u11_ver" = "v2.9.9" ] || fail "U11 get_realm_version got unexpected: $u11_ver"
+u11_sha="$(fetch_realm_digest v2.9.9 x86_64-unknown-linux-musl)"
+[ "$u11_sha" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ] || fail "U11 fetch_realm_digest cache miss or wrong sha: $u11_sha"
+[ "$(wc -l < "$u11_api_calls" | tr -d ' ')" -eq 1 ] || fail "U11 expected 1 GitHub API call with cache, got $(wc -l < "$u11_api_calls")"
+unset -f curl
+
+# 2) open_firewall 遇到 save_firewall 返回 2（无持久化服务）时仅警告不误报失败
+eval "$original_open_firewall"
+ufw() { return 1; }
+firewall-cmd() { return 1; }
+iptables() {
+    if [ "${1:-}" = -w ]; then shift 2; fi
+    case "$1" in
+        -C) return 1 ;;
+        -I) return 0 ;;
+        *) return 0 ;;
+    esac
+}
+save_firewall() { return 2; }
+: > "$FIREWALL_FILE"
+u11_fw_out="$(open_firewall 10000 2>&1)"
+u11_fw_rc=$?
+[ "$u11_fw_rc" -eq 0 ] || fail "U11 open_firewall failed when save_firewall returned 2 (rc=$u11_fw_rc)"
+case "$u11_fw_out" in *"未检测到 iptables 持久化服务"*) ;; *) fail "U11 missing persistence warning: $u11_fw_out" ;; esac
+unset -f ufw firewall-cmd iptables
+save_firewall() { :; }
+
+# 3) ip6t_run 兼容不支持 -w 5 的旧版 ip6tables
+u11_ip6_log="$tmp/u11_ip6.log"
+: > "$u11_ip6_log"
+ip6tables() {
+    printf '%s\n' "$*" >> "$u11_ip6_log"
+    if [ "${1:-}" = "-w" ]; then
+        printf 'ip6tables: unknown option "--wait"\n' >&2
+        return 2
+    fi
+    return 0
+}
+ip6t_run -I INPUT -p tcp --dport 10000 -j ACCEPT || fail 'U11 ip6t_run did not fall back without -w 5'
+grep -qxF -- '-I INPUT -p tcp --dport 10000 -j ACCEPT' "$u11_ip6_log" || fail 'U11 ip6t_run fallback args wrong'
+ip6tables() { return 1; }
+
+# 4) acquire_lock 在非 root 遇 EPERM 时绝不误删活跃锁目录
+u11_lock="$tmp/u11_eperm.lock"
+mkdir -p "${u11_lock}.d"
+printf '1\n' > "${u11_lock}.d/pid"
+(
+    PATH="$f21_minbin"
+    kill() { printf 'kill: (1) - Operation not permitted\n' >&2; return 1; }
+    acquire_lock "$u11_lock" >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 2 ] || exit 1
+    [ -d "${u11_lock}.d" ] || exit 2
+) || fail "U11 acquire_lock removed active lock on EPERM (rc=$?)"
+rm -rf "${u11_lock}.d"
+
+# 5) boot.sh 包含 INT/TERM 信号清理与 apt-get 锁等待参数
+grep -q 'INT' ./boot.sh && grep -q 'TERM' ./boot.sh || fail 'U11 boot.sh missing INT/TERM cleanup trap'
+grep -q 'DPkg::Lock::Timeout=120' ./boot.sh || fail 'U11 boot.sh missing DPkg::Lock::Timeout=120'
+
 # F38 README checks removed 2026-11-29: user deleted the non-interactive + Hysteria2
 # sections from README.md, so these content checks no longer apply. The P1 hint
 # behavior (quoted-string ports) is still covered by the P1 test above (add_rule output).
-printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1), prompts (F40), universal/64MB/multi-OS (U1-U10)\n' 
+printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1), prompts (F40), universal/64MB/multi-OS (U1-U11)\n' 
