@@ -1672,4 +1672,112 @@ grep -q 'DPkg::Lock::Timeout=120' ./boot.sh || fail 'U11 boot.sh missing DPkg::L
 # F38 README checks removed 2026-11-29: user deleted the non-interactive + Hysteria2
 # sections from README.md, so these content checks no longer apply. The P1 hint
 # behavior (quoted-string ports) is still covered by the P1 test above (add_rule output).
-printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1), prompts (F40), universal/64MB/multi-OS (U1-U11)\n' 
+# ---------- 12. 本次全面体检回归（U12-U16） ----------
+# U12: collect_uninstall_ports 遇到仅注释行、末尾注释/空行时不能误判为收集失败
+printf '# 格式：监听端口|目标地址|目标端口|备注\n' > "$RULES_FILE"
+u12_out="$tmp/u12_ports"
+collect_uninstall_ports "$u12_out" || fail 'U12 collect_uninstall_ports failed on comment-only rules file'
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|ok\n# tail comment\n\n' > "$RULES_FILE"
+collect_uninstall_ports "$u12_out" || fail 'U12 collect_uninstall_ports failed when rules file ends with comment/blank line'
+grep -qxF '10000' "$u12_out" || fail 'U12 collect_uninstall_ports lost port 10000'
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+gen_config || fail 'U12 cleanup gen_config failed'
+
+# U13: nft 的 add table/add chain 在对象已存在时返回 1，open_firewall 必须幂等
+eval "$original_open_firewall"
+eval "$original_close_firewall"
+u13_state="$tmp/u13_nft.state"
+: > "$u13_state"
+nft() {
+    case "$*" in
+        "add chain "*)
+            if grep -qx 'chain' "$u13_state"; then return 1; fi
+            echo chain >> "$u13_state"
+            return 0
+            ;;
+    esac
+    case "${1:-}" in
+        list)
+            if [ "${2:-}" = "ruleset" ]; then printf 'table inet filter {\n}\n'; return 0; fi
+            if [ "${2:-}" = "table" ]; then grep -qx 'table' "$u13_state"; return $?; fi
+            if [ "${2:-}" = "chain" ]; then grep -qx 'chain' "$u13_state"; return $?; fi
+            return 0
+            ;;
+        add)
+            if [ "${2:-}" = "table" ]; then
+                if grep -qx 'table' "$u13_state"; then return 1; fi
+                echo table >> "$u13_state"
+                return 0
+            fi
+            if [ "${2:-}" = "rule" ]; then printf '%s\n' "$*" >> "$u13_state"; return 0; fi
+            return 0
+            ;;
+        -a)
+            printf '  tcp dport 10000 accept # handle 11\n  udp dport 10000 accept # handle 12\n'
+            return 0
+            ;;
+        delete) return 0 ;;
+    esac
+}
+(
+    PATH="$u6_minbin"
+    : > "$FIREWALL_FILE"
+    open_firewall 10000 >/dev/null 2>&1 || exit 1
+    open_firewall 10001 >/dev/null 2>&1 || exit 2
+    grep -qxF '10000|nft|tcp' "$FIREWALL_FILE" || exit 3
+    grep -qxF '10000|nft|udp' "$FIREWALL_FILE" || exit 4
+    grep -qxF '10001|nft|tcp' "$FIREWALL_FILE" || exit 5
+    grep -qxF '10001|nft|udp' "$FIREWALL_FILE" || exit 6
+    close_firewall 10000 >/dev/null 2>&1 || exit 7
+    close_firewall 10001 >/dev/null 2>&1 || exit 8
+) || fail "U13 nftables idempotent open/close failed (rc=$?)"
+unset -f nft
+
+# U14: 卸载时跳跃规则存盘失败，必须保留配置目录和 hop.list（不能删完配置留下重启复活的孤儿规则）
+(
+    close_firewall() { return 0; }
+    save_firewall() { return 1; }
+    INIT_SYSTEM="systemd"
+    mkdir -p "$CONF_DIR"
+    printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+    printf '10000|iptables|tcp\n' > "$FIREWALL_FILE"
+    printf '10000|20000|20000\n' > "$HOP_FILE"
+    printf '#!/bin/sh\nexit 0\n' > "$HOP_SCRIPT"
+    chmod +x "$HOP_SCRIPT"
+    if UNINSTALL_CONFIRM=yes do_uninstall >/dev/null 2>&1; then exit 1; fi
+    [ ! -e "$CONF_DIR" ] || exit 2
+    u14_kept="$(ls -d "$tmp"/realm.uninstalled-* 2>/dev/null | head -n 1)"
+    [ -n "$u14_kept" ] || exit 3
+    grep -qxF '10000|20000|20000' "$u14_kept/hop.list" || exit 4
+    grep -qxF '10000|iptables|tcp' "$u14_kept/firewall.list" || exit 5
+) || fail "U14 do_uninstall did not keep config on hop save failure (rc=$?)"
+rm -rf "$tmp"/realm.uninstalled-*
+
+# U15: 原来没有服务文件且 daemon-reload 失败时，新写的 unit 必须删除，不能留残留
+(
+    eval "$original_write_service"
+    INIT_SYSTEM="systemd"
+    SYSTEMD_UNIT="$tmp/u15/realm.service"
+    CONF_DIR="$tmp/u15conf"
+    HOP_SCRIPT="$tmp/u15conf/hop.sh"
+    BIN_PATH="$tmp/realm-bin"
+    systemctl() { [ "${1:-}" = "daemon-reload" ] && return 1; return 0; }
+    write_service >/dev/null 2>&1 && exit 1
+    [ ! -e "$SYSTEMD_UNIT" ] || exit 2
+) || fail "U15 write_service left new unit behind after daemon-reload failure (rc=$?)"
+
+# U16: 没有任何规则时 do_restart 不应重写服务文件
+(
+    BIN_PATH="$tmp/u16-bin"
+    printf '#!/bin/sh\nexit 0\n' > "$BIN_PATH"
+    chmod +x "$BIN_PATH"
+    INIT_SYSTEM="systemd"
+    SYSTEMD_UNIT="$tmp/u16/realm.service"
+    printf '# 格式：监听端口|目标地址|目标端口|备注\n' > "$tmp/u16_rules"
+    RULES_FILE="$tmp/u16_rules"
+    write_service() { echo CALLED > "$tmp/u16_called"; }
+    do_restart >/dev/null 2>&1 && exit 1
+    [ ! -e "$tmp/u16_called" ] || exit 2
+) || fail "U16 do_restart rewrote service file when no rules exist (rc=$?)"
+
+printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1), prompts (F40), universal/64MB/multi-OS (U1-U11), audit regression (U12-U16)\n' 

@@ -63,10 +63,10 @@ trap 'rm -f "$f"; exit 143' TERM
 
 ok=0
 for u in \
-    https://raw.githubusercontent.com/imthnio/vps-zhongzhuan/main/install.sh \
-    https://gh-proxy.com/https://raw.githubusercontent.com/imthnio/vps-zhongzhuan/main/install.sh \
-    https://v6.gh-proxy.com/https://raw.githubusercontent.com/imthnio/vps-zhongzhuan/main/install.sh \
-    https://fastly.jsdelivr.net/gh/imthnio/vps-zhongzhuan@main/install.sh
+    https://raw.githubusercontent.com/imthnio/zhongzhuan/main/install.sh \
+    https://gh-proxy.com/https://raw.githubusercontent.com/imthnio/zhongzhuan/main/install.sh \
+    https://v6.gh-proxy.com/https://raw.githubusercontent.com/imthnio/zhongzhuan/main/install.sh \
+    https://fastly.jsdelivr.net/gh/imthnio/zhongzhuan@main/install.sh
 do
     dl_ok=0
     if command -v curl >/dev/null 2>&1; then

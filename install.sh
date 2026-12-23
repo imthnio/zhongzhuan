@@ -1536,14 +1536,27 @@ EOF
     if [ "$INIT_SYSTEM" = "systemd" ]; then
         if ! systemctl daemon-reload; then
             say_err "systemd daemon-reload 失败"
-            [ -n "$svc_bak" ] && { cp -p "$svc_bak" "$svc_file" 2>/dev/null; systemctl daemon-reload >/dev/null 2>&1 || true; }
+            if [ -n "$svc_bak" ]; then
+                cp -p "$svc_bak" "$svc_file" 2>/dev/null
+            else
+                # 原来没有服务文件：删掉刚写入的新文件，避免留下未生效的残留 unit
+                rm -f "$svc_file"
+            fi
+            systemctl daemon-reload >/dev/null 2>&1 || true
             rm -f "$svc_bak"
             return 1
         fi
     fi
     if ! service_enable; then
         say_err "设置 realm 开机自启失败"
-        [ -n "$svc_bak" ] && { cp -p "$svc_bak" "$svc_file" 2>/dev/null; [ "$INIT_SYSTEM" = "systemd" ] && systemctl daemon-reload >/dev/null 2>&1 || true; }
+        if [ -n "$svc_bak" ]; then
+            cp -p "$svc_bak" "$svc_file" 2>/dev/null
+        else
+            rm -f "$svc_file"
+        fi
+        if [ "$INIT_SYSTEM" = "systemd" ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
         rm -f "$svc_bak"
         return 1
     fi
@@ -1693,8 +1706,14 @@ iptables_has_blocking_rules() {
 # nftables 独立表管理：仅在无 ufw/firewalld/iptables 且 nft 有启用规则集时使用
 nft_open_port() {
     local port="$1" proto="$2"
-    nft add table inet zhuanfa >/dev/null 2>&1 || return 1
-    nft 'add chain inet zhuanfa input { type filter hook input priority -10; policy accept; }' >/dev/null 2>&1 || return 1
+    # nft 的 add table/add chain 在对象已存在时会报 “File exists” 并返回非 0，
+    # 不能无脑 add：先查存在性再补建，否则同一端口放行第二个协议（或后续端口）会失败。
+    if ! nft list table inet zhuanfa >/dev/null 2>&1; then
+        nft add table inet zhuanfa >/dev/null 2>&1 || return 1
+    fi
+    if ! nft list chain inet zhuanfa input >/dev/null 2>&1; then
+        nft 'add chain inet zhuanfa input { type filter hook input priority -10; policy accept; }' >/dev/null 2>&1 || return 1
+    fi
     if ! nft list chain inet zhuanfa input 2>/dev/null | grep -Eq "${proto} dport ${port} accept"; then
         nft add rule inet zhuanfa input "$proto" dport "$port" accept >/dev/null 2>&1 || return 1
     fi
@@ -1803,11 +1822,11 @@ open_firewall() {
                 if ! ip6t_run -C INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT; then
                     if ip6t_run -I INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT; then
                         ipt_changed=1
-                        record_firewall_rule "$port" ip6tables "$proto" || true
+                        record_firewall_rule "$port" ip6tables "$proto" || { say_warn "无法记录 $port/$proto 的 IPv6 防火墙归属"; failed=1; }
                     elif ! ip6t_run -C INPUT -p "$proto" --dport "$port" -j ACCEPT; then
                         if ip6t_run -I INPUT -p "$proto" --dport "$port" -j ACCEPT; then
                             ipt_changed=1
-                            record_firewall_rule "$port" ip6tables "$proto" || true
+                            record_firewall_rule "$port" ip6tables "$proto" || { say_warn "无法记录 $port/$proto 的 IPv6 防火墙归属"; failed=1; }
                         fi
                     fi
                 fi
@@ -3073,11 +3092,11 @@ del_rule() {
 
 do_restart() {
     need_installed || return 1
-    ensure_hop_hook
     if ! has_rules; then
         say_warn "还没有转发规则，不需要启动服务；请先选菜单 2 添加规则"
         return 1
     fi
+    ensure_hop_hook
     # F18：先备份 rules.list + config.json，失败时恢复旧配置并重启；
     # 生成一次 config.json + 重启一次服务 + 3 次轮询校验全部规则端口监听（不再按规则数循环重启触发 systemd 限流）。
     local backup conf_backup="" failed=0
@@ -3264,7 +3283,9 @@ do_install() {
     unregister_cleanup "$old_conf"
     unregister_cleanup "$old_svc"
     unregister_cleanup "$old_rules"
-    install_shortcut
+    if ! install_shortcut; then
+        say_warn "快捷命令创建失败（${SHORTCUT}），可继续用 bash 运行本脚本"
+    fi
     echo ""
     say_ok "安装完成！以后在终端输入 zhuanfa 就能打开管理菜单"
 }
@@ -3300,8 +3321,13 @@ collect_uninstall_ports() {
     local out="$1" _p _a _rp _n
     : > "$out" || return 1
     if [ -f "$RULES_FILE" ]; then
+        # 用 if 包住写入：循环体最后一条命令的退出状态就是 while 的退出状态，
+        # 若写成 `is_port && printf`，文件末尾是注释/空行/非法行时 is_port 失败，
+        # 会让本函数返回 1，卸载被误判为“收集端口失败”而中止。
         while IFS='|' read -r _p _a _rp _n || [ -n "${_p:-}" ]; do
-            is_port "${_p:-}" && printf '%s\n' "$_p" >> "$out"
+            if is_port "${_p:-}"; then
+                printf '%s\n' "$_p" >> "$out" || return 1
+            fi
         done < "$RULES_FILE" || return 1
     fi
     if [ -f "$FIREWALL_FILE" ]; then
@@ -3336,7 +3362,7 @@ do_uninstall() {
     service_disable_and_remove
     # F6：汇总每条端口的回收结果；失败的端口记下来，最后统一报错，
     # 只有全部回收成功才删配置目录。
-    local fw_failed="" hop_failed=0
+    local fw_failed="" hop_failed=0 hop_backup=""
     for p in $ports; do
         if ! close_firewall "$p"; then
             fw_failed="$fw_failed $p"
@@ -3350,7 +3376,6 @@ do_uninstall() {
     if [ -f "$HOP_SCRIPT" ] || [ -f "$HOP_FILE" ]; then
         had_hop=1
         # 先备份清单：清理失败时能恢复清单再试，不丢清理依据
-        local hop_backup=""
         if [ -f "$HOP_FILE" ]; then
             hop_backup="$(make_temp_file "$CONF_DIR" ".hop.bak")" && cp -p "$HOP_FILE" "$hop_backup" || hop_backup=""
         fi
@@ -3360,15 +3385,20 @@ do_uninstall() {
             [ -n "$hop_backup" ] && cp -p "$hop_backup" "$HOP_FILE" 2>/dev/null
             hop_failed=1
         fi
-        [ -n "$hop_backup" ] && rm -f "$hop_backup"
     fi
     # 只有清过跳跃规则时才顺手存盘（且不安装任何新包）
-    # F15：存盘失败要警告；无持久化服务（返回 2）不算失败
+    # F15：存盘失败要警告并算清理未完成（否则重启后跳跃规则复活、脚本却已卸载，
+    # 会留下无法自动回收的孤儿规则）；无持久化服务（返回 2）不算失败
     if [ "$had_hop" -eq 1 ]; then
         local _svrc=0
         save_firewall 0 || _svrc=$?
-        [ "$_svrc" -eq 1 ] && say_warn "iptables 跳跃规则存盘失败，重启后跳跃可能复活"
+        if [ "$_svrc" -eq 1 ]; then
+            say_warn "iptables 跳跃规则存盘失败，重启后跳跃可能复活"
+            hop_failed=1
+            [ -n "$hop_backup" ] && cp -p "$hop_backup" "$HOP_FILE" 2>/dev/null
+        fi
     fi
+    [ -n "$hop_backup" ] && rm -f "$hop_backup"
     # F6：有规则没回收干净时，不删 firewall.list——把整个配置目录改名保留，
     # 明确报错列出未回收的端口和手动清理命令；只有全部回收成功才 rm -rf。
     if [ -n "$fw_failed" ] || [ "$hop_failed" -ne 0 ]; then
